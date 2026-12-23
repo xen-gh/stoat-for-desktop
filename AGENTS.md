@@ -85,8 +85,9 @@ Relevant files include:
 
 - Preserve both input paths:
   - Focused window: Electron `before-input-event`.
-  - Unfocused window: global `keyspy` events.
-- Ignore global keyspy events while the window is focused to prevent duplicate activation.
+  - Unfocused window: global `keyspy` events on X11/Windows/macOS; xdg-desktop-portal GlobalShortcuts `Activated`/`Deactivated` signals on Wayland sessions (`src/native/waylandShortcuts.ts`, keyed as `portal:<shortcutId>` in held-key bookkeeping).
+- Ignore global keyspy events while the window is focused to prevent duplicate activation. This applies to keyspy only. Portal `Activated`/`Deactivated` signals must be processed in BOTH focus states: on Wayland the compositor grabs the bound key before Electron ever sees it (`before-input-event` never fires for it), so gating portal signals on focus leaves focused PTT dead.
+- While a portal session is live (`isPortalSessionActive()`), the Electron `before-input-event` path must stand down for exactly the portal-grabbed keybinds (`portalGrabbedKeybindIds`, the keybinds with a keysym-representable trigger) so activation stays single. Only skip `keyDown`; still process `keyUp` so a hold-mode press that Electron handled during a portal-down window still releases. With no live portal session (denied authorization or reconnect window), the focused window falls back to `before-input-event` like other platforms.
 - Allow the PTT key to be typed in text inputs while preventing unrelated web keybind handlers from firing.
 - Keep capture-phase DOM key interception in `src/world/pushToTalk.ts` synchronized with native key matching.
 - Keep `parseAccelerators()` behavior compatible in native and preload code.
@@ -205,7 +206,7 @@ Relevant files include:
 - Do not implement `isWayland()` with `ipcRenderer.invoke()`; that returns a Promise and leaves the paired web integration dormant.
 - Do not route the reserved source through PTT, microphone gain, RNNoise, noise gate, or normal input-device settings.
 - Do not remove the Stoat process/client exclusion; doing so feeds call audio back into screen-share audio.
-- Do not claim native Wayland PTT support. Virtual screen audio works independently from keyspy, which still requires X11/XWayland for global shortcuts.
+- Do not claim native Wayland PTT support through keyspy. On Wayland sessions PTT registers through the xdg-desktop-portal GlobalShortcuts API (see `fork-changes.md` §2.9); keyspy still requires X11/XWayland. Virtual screen audio works independently of both.
 
 ## Configuration and Persistence
 
@@ -236,6 +237,7 @@ Relevant files include:
 ### Do
 
 - Keep `keyspy`, `electron`, `bufferutil`, `utf-8-validate`, and `node-pipewire` external in `vite.main.config.ts`.
+- Keep `@homebridge/dbus-native` bundled (not external): the fork's asar ships only external dependencies, and this pure-JS portal dependency must be inside the Vite `main.js` bundle for Wayland PTT to survive packaging.
 - Keep `keyspy` unpacked from asar.
 - Keep the auto-unpack-natives plugin enabled for `node-pipewire`'s native binding.
 - Keep `nodeLinker: hoisted`; native copy paths and keyspy packaging rely on the flat layout.
@@ -272,7 +274,7 @@ Relevant files include:
 ### Do Not
 
 - Do not remove `--no-sandbox` or `start:x11` as redundant flags.
-- Do not claim native Wayland supports the same keyspy behavior as X11/XWayland.
+- Do not claim native Wayland supports the same keyspy behavior as X11/XWayland. Global PTT on native Wayland goes through the xdg-desktop-portal GlobalShortcuts API (`src/native/waylandShortcuts.ts`), not keyspy; keep the two input paths and their platform gating (`isWayland`) intact.
 - Do not assume prebuilt macOS keyspy behavior proves Windows/Linux package hooks work.
 - Do not make platform-specific capture or PTT changes without checking the other platform paths for shared assumptions.
 

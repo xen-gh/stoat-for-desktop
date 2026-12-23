@@ -3,7 +3,17 @@ import * as path from "node:path";
 
 import { app, ipcMain } from "electron";
 
+import { isWayland } from "../constants";
+
 import { config } from "./config";
+import {
+  closePortalShortcuts,
+  isPortalSessionActive,
+  keybindToPreferredTrigger,
+  keybindsToPortalShortcuts,
+  portalShortcutIdFor,
+  syncPortalShortcuts,
+} from "./waylandShortcuts";
 import { mainWindow } from "./window";
 
 let GlobalKeyboardListener: any = null;
@@ -19,6 +29,17 @@ process.on("uncaughtException", (err: NodeJS.ErrnoException) => {
       crashHandled = true;
       handleKeyspyCrash("epipe-uncaught", -1, err.message);
     }
+    return;
+  }
+  // Defensive backstop for the Wayland portal path: writes on a socket that
+  // just ended surface as these codes. The portal module's own 'error'/'end'
+  // listeners already turn them into a connection-lost + reconnect, so an
+  // escaped one must not kill the app.
+  if (
+    err.code === "ERR_STREAM_WRITE_AFTER_END" ||
+    err.code === "ERR_STREAM_DESTROYED"
+  ) {
+    pttLog(`Caught ${err.code} uncaught exception (ignored)`);
     return;
   }
   throw err;
@@ -375,15 +396,33 @@ function handleBeforeInputEvent(event: Electron.Event, input: Electron.Input) {
   const matchingKeybind =
     input.type === "keyUp"
       ? currentKeybinds.find(
-        (keybind) => keybind.id === heldPttBindingsByKey.get(keyStateId),
-      )
+          (keybind) => keybind.id === heldPttBindingsByKey.get(keyStateId),
+        )
       : findMatchingKeybind(input);
   const focused = mainWindow?.isFocused() ?? false;
 
   pttLog(
     `Input event: type=${input.type}, key=${input.key}, code=${input.code}, ` +
-    `isPttKey=${Boolean(matchingKeybind)}, pttActive=${isPttActive}, focused=${focused}`,
+      `isPttKey=${Boolean(matchingKeybind)}, pttActive=${isPttActive}, focused=${focused}`,
   );
+
+  // On a native Wayland session with a live portal grab, GNOME consumes the
+  // PTT key at the compositor level even when our window is focused, and the
+  // portal Activated/Deactivated handlers are the authoritative input path.
+  // Stand down for key-downs of exactly the portal-grabbed keybinds so
+  // activation stays single even if the key also reaches us; key-up is never
+  // skipped, because a hold-mode key-down that the Electron path handled
+  // (portal was down at the time) must still be released here.
+  if (
+    isWayland &&
+    input.type === "keyDown" &&
+    matchingKeybind &&
+    isPortalSessionActive() &&
+    portalGrabbedKeybindIds.has(matchingKeybind.id)
+  ) {
+    pttLog("Ignoring Electron keyDown for portal-grabbed PTT key");
+    return;
+  }
 
   if (!matchingKeybind) {
     if (input.type === "keyDown") {
@@ -407,7 +446,7 @@ function handleBeforeInputEvent(event: Electron.Event, input: Electron.Input) {
       heldPttBindingsByKey.set(keyStateId, matchingKeybind.id);
       activatePtt(
         "before-input-event keyDown" +
-        (focused ? " (focused)" : " (unfocused)"),
+          (focused ? " (focused)" : " (unfocused)"),
       );
     } else if (input.type === "keyUp") {
       heldKeys.delete(keyIdentifier);
@@ -417,7 +456,7 @@ function handleBeforeInputEvent(event: Electron.Event, input: Electron.Input) {
       if (heldPttBindings.size === 0) {
         deactivatePtt(
           "before-input-event keyUp" +
-          (focused ? " (focused)" : " (unfocused)"),
+            (focused ? " (focused)" : " (unfocused)"),
         );
       }
     }
@@ -521,13 +560,13 @@ async function startKeyspy(): Promise<void> {
       const matchingKeybind =
         event.state === "UP"
           ? currentKeybinds.find(
-            (keybind) => keybind.id === heldPttBindingsByKey.get(keyStateId),
-          )
+              (keybind) => keybind.id === heldPttBindingsByKey.get(keyStateId),
+            )
           : findMatchingKeyspyBinding(event, isDown);
 
       pttLog(
         `Keyspy event: name=${event.name}, mapped=${mappedKey}, state=${event.state}, ` +
-        `isPttKey=${Boolean(matchingKeybind)}, pttActive=${isPttActive}`,
+          `isPttKey=${Boolean(matchingKeybind)}, pttActive=${isPttActive}`,
       );
 
       if (!matchingKeybind) {
@@ -658,6 +697,145 @@ function handleKeyspyCrash(
   }, delay);
 }
 
+// -----------------------------------------------------------------------------
+// Wayland portal input path (xdg-desktop-portal GlobalShortcuts)
+//
+// On native Wayland there is no global key listener; the compositor owns all
+// key events. Instead we register the keybinds with the desktop portal, which
+// emits Activated/Deactivated per press/release regardless of window focus.
+// The portal module owns the D-Bus/session lifecycle and reconnects on its
+// own; this file remains the sole owner of PTT state.
+// -----------------------------------------------------------------------------
+
+// Map from portal shortcut id back to the keybind id it was registered for.
+let portalKeybindIds = new Map<string, string>();
+
+// Keybind ids whose trigger the portal actually grabbed (keysym-representable
+// triggers). While a portal session is live, GNOME swallows these keys at the
+// compositor level even when our window is focused, so the Electron input
+// path must stand down for them and the portal signals are authoritative.
+let portalGrabbedKeybindIds = new Set<string>();
+
+function portalKeybindFor(shortcutId: string): ParsedKeybind | undefined {
+  const keybindId = portalKeybindIds.get(shortcutId);
+  if (!keybindId) return undefined;
+  return currentKeybinds.find((keybind) => keybind.id === keybindId);
+}
+
+function handlePortalActivated(shortcutId: string): void {
+  const keybind = portalKeybindFor(shortcutId);
+  const keyStateId = `portal:${shortcutId}`;
+
+  pttLog(
+    `Portal Activated: ${shortcutId}, isPttKey=${Boolean(keybind)}, ` +
+      `pttActive=${isPttActive}, focused=${isWindowFocused}`,
+  );
+
+  // Unlike keyspy, the portal must be processed in BOTH focus states: GNOME
+  // grabs the key at the compositor level, so while a portal session is live
+  // the key never reaches before-input-event, focused or not. The Electron
+  // input path stands down for portal-grabbed keybinds instead (see
+  // handleBeforeInputEvent), which keeps activation single in hold and
+  // toggle modes.
+  if (!keybind) {
+    pttLog(`Ignoring Activated for stale shortcut: ${shortcutId}`);
+    return;
+  }
+
+  if (config.pushToTalkMode === "hold") {
+    if (heldPttBindingsByKey.has(keyStateId)) {
+      pttLog(`Ignoring portal auto-repeat for: ${shortcutId}`);
+      return;
+    }
+
+    heldKeys.add(keyStateId);
+    heldPttBindings.add(keybind.id);
+    heldPttBindingsByKey.set(keyStateId, keybind.id);
+    activatePtt("portal keydown");
+  } else {
+    if (heldKeys.has(keyStateId)) {
+      return;
+    }
+
+    heldKeys.add(keyStateId);
+    heldPttBindingsByKey.set(keyStateId, keybind.id);
+
+    isPttActive = !isPttActive;
+    sendPttState(isPttActive);
+    pttLog("Portal PTT toggled:", isPttActive ? "ON" : "OFF");
+  }
+}
+
+function handlePortalDeactivated(shortcutId: string): void {
+  const keyStateId = `portal:${shortcutId}`;
+  const bindingId = heldPttBindingsByKey.get(keyStateId);
+
+  pttLog(`Portal Deactivated: ${shortcutId}, pttActive=${isPttActive}`);
+
+  // Processed in both focus states; keep key-up bookkeeping symmetrical with
+  // the Activated handler above.
+  heldKeys.delete(keyStateId);
+  heldPttBindingsByKey.delete(keyStateId);
+
+  if (config.pushToTalkMode !== "hold") {
+    // Toggle mode keeps its latched state but must still clear release
+    // bookkeeping so the next press is not mistaken for autorepeat.
+    return;
+  }
+
+  if (bindingId) {
+    heldPttBindings.delete(bindingId);
+    if (heldPttBindings.size === 0) {
+      deactivatePtt("portal keyup");
+    }
+  }
+}
+
+function handlePortalConnectionLost(reason: string): void {
+  pttLog(`Portal shortcuts lost: ${reason}`);
+
+  // Release events may have been lost with the session.
+  heldKeys.clear();
+  heldPttBindings.clear();
+  heldPttBindingsByKey.clear();
+
+  // Hold mode fails closed; toggle mode keeps its latched state while the
+  // portal module schedules its bounded reconnect and re-bind.
+  if (config.pushToTalkMode === "hold" && isPttActive) {
+    isPttActive = false;
+    sendPttState(false);
+  }
+}
+
+async function startPortalShortcuts(): Promise<void> {
+  portalKeybindIds = new Map(
+    currentKeybinds.map((keybind) => [
+      portalShortcutIdFor(keybind),
+      keybind.id,
+    ]),
+  );
+  portalGrabbedKeybindIds = new Set(
+    currentKeybinds
+      .filter((keybind) => keybindToPreferredTrigger(keybind) !== null)
+      .map((keybind) => keybind.id),
+  );
+
+  const ok = await syncPortalShortcuts(
+    keybindsToPortalShortcuts(currentKeybinds),
+    {
+      onActivated: handlePortalActivated,
+      onDeactivated: handlePortalDeactivated,
+      onConnectionLost: handlePortalConnectionLost,
+    },
+  );
+
+  if (ok) {
+    pttLog("✓ Portal global shortcuts registered");
+  } else {
+    pttLog("✗ Portal global shortcuts unavailable");
+  }
+}
+
 export async function registerPushToTalkHotkey(): Promise<void> {
   pttLog("Registering PTT hotkey...");
 
@@ -697,7 +875,12 @@ export async function registerPushToTalkHotkey(): Promise<void> {
     isWindowFocused = mainWindow.isFocused();
     pttLog("Window initially focused:", isWindowFocused);
 
-    await startKeyspy();
+    if (isWayland) {
+      // keyspy cannot see global keys on native Wayland; use the portal.
+      await startPortalShortcuts();
+    } else {
+      await startKeyspy();
+    }
 
     if (focusHandler) {
       mainWindow.off("focus", focusHandler);
@@ -742,7 +925,11 @@ export async function registerPushToTalkHotkey(): Promise<void> {
   } else {
     pttLog("Toggle mode preserving PTT state:", isPttActive ? "ON" : "OFF");
   }
-  pttLog("✓ PTT initialized with keyspy");
+  pttLog(
+    `✓ PTT initialized with ${
+      isWayland ? "portal global shortcuts" : "keyspy"
+    }`,
+  );
 }
 
 export function unregisterPushToTalkHotkey(
@@ -809,6 +996,10 @@ export function unregisterPushToTalkHotkey(
     keyboardListenerInstance = null;
   }
 
+  closePortalShortcuts();
+  portalKeybindIds = new Map();
+  portalGrabbedKeybindIds = new Set();
+
   heldKeys.clear();
   heldPttBindings.clear();
   heldPttBindingsByKey.clear();
@@ -819,7 +1010,11 @@ export function getPushToTalkState(): boolean {
 }
 
 export function initPushToTalk(): void {
-  pttLog("Initializing PTT (keyspy method)...");
+  pttLog(
+    isWayland
+      ? "Initializing PTT (xdg-desktop-portal GlobalShortcuts method)..."
+      : "Initializing PTT (keyspy method)...",
+  );
   pttLog("Config:", {
     enabled: config.pushToTalk,
     keybind: config.pushToTalkKeybind,
