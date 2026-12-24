@@ -77,6 +77,11 @@ const makers: ForgeConfig["makers"] = [
         "--device=dri",
         "--device=all",
         "--socket=pulseaudio",
+        // Wayland push-to-talk (fork-changes.md §2.9): the xdg-desktop-portal
+        // GlobalShortcuts API lives on the session bus, so the sandbox needs
+        // session-bus access for portal registration. NOTE: added but not yet
+        // verified end-to-end in a Flatpak build.
+        "--socket=session-bus",
         "--filesystem=xdg-run/pipewire-0",
         "--filesystem=xdg-videos:ro",
         "--filesystem=xdg-pictures:ro",
