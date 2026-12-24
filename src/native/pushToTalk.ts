@@ -11,8 +11,12 @@ import {
   isPortalSessionActive,
   keybindToPreferredTrigger,
   keybindsToPortalShortcuts,
+  listPortalShortcuts,
+  openPortalShortcutSettings,
   portalShortcutIdFor,
+  portalTriggerMatchesKeybind,
   syncPortalShortcuts,
+  type PortalTriggerMap,
 } from "./waylandShortcuts";
 import { mainWindow } from "./window";
 
@@ -716,6 +720,62 @@ let portalKeybindIds = new Map<string, string>();
 // path must stand down for them and the portal signals are authoritative.
 let portalGrabbedKeybindIds = new Set<string>();
 
+// Last trigger text the portal reported per shortcut id (KDE only; GNOME
+// answers empty). Refreshed on bind and on ShortcutsChanged.
+let portalTriggers: PortalTriggerMap = new Map();
+
+// Diagnostic tripwire: while the portal claims a grab, these handlers are the
+// ONLY input path (the Electron path stands down for grabbed keys). If the
+// compositor never delivers Activated/Deactivated, PTT is silently dead, so
+// the first signal is logged explicitly and the counter is exposed in status.
+let portalSignalsSeen = 0;
+
+function recomputePortalGrabbed(): void {
+  const had = portalGrabbedKeybindIds;
+  portalGrabbedKeybindIds = new Set(
+    currentKeybinds
+      .filter((keybind) => {
+        const trigger = portalTriggers.get(portalShortcutIdFor(keybind));
+        if (trigger === undefined) {
+          // No trigger echo (GNOME shape): assume anything keysym-representable
+          // was grabbed, which is what the portal was asked to bind.
+          return keybindToPreferredTrigger(keybind) !== null;
+        }
+        return portalTriggerMatchesKeybind(trigger, keybind);
+      })
+      .map((keybind) => keybind.id),
+  );
+  const changed =
+    had.size !== portalGrabbedKeybindIds.size ||
+    [...had].some((id) => !portalGrabbedKeybindIds.has(id));
+  if (changed) {
+    pttLog(
+      "Portal grabbed keybinds:",
+      [...portalGrabbedKeybindIds],
+      "triggers:",
+      JSON.stringify(Object.fromEntries(portalTriggers)),
+    );
+  }
+}
+
+function handlePortalShortcutsChanged(triggers: PortalTriggerMap): void {
+  if (triggers.size === 0) return; // empty payload = implementation detail
+  for (const [id, trigger] of triggers) {
+    portalTriggers.set(id, trigger);
+  }
+  for (const [id, trigger] of triggers) {
+    pttLog(
+      trigger
+        ? `Portal shortcut "${id}" is now bound to "${trigger}" (edited in system settings)`
+        : `Portal shortcut "${id}" has no key assigned anymore (edited in system settings)`,
+    );
+  }
+  // A re-bound or cleared key changes which keybinds the compositor swallows;
+  // without this the Electron path would keep standing down for a key that is
+  // no longer grabbed (or activate twice for one that is).
+  recomputePortalGrabbed();
+}
+
 function portalKeybindFor(shortcutId: string): ParsedKeybind | undefined {
   const keybindId = portalKeybindIds.get(shortcutId);
   if (!keybindId) return undefined;
@@ -725,6 +785,11 @@ function portalKeybindFor(shortcutId: string): ParsedKeybind | undefined {
 function handlePortalActivated(shortcutId: string): void {
   const keybind = portalKeybindFor(shortcutId);
   const keyStateId = `portal:${shortcutId}`;
+
+  portalSignalsSeen++;
+  if (portalSignalsSeen === 1) {
+    pttLog("✓ Portal relay confirmed (first Activated received)");
+  }
 
   pttLog(
     `Portal Activated: ${shortcutId}, isPttKey=${Boolean(keybind)}, ` +
@@ -814,23 +879,40 @@ async function startPortalShortcuts(): Promise<void> {
       keybind.id,
     ]),
   );
-  portalGrabbedKeybindIds = new Set(
-    currentKeybinds
-      .filter((keybind) => keybindToPreferredTrigger(keybind) !== null)
-      .map((keybind) => keybind.id),
-  );
+  // Determined from the portal's actual bind result below; until then assume
+  // nothing is grabbed so the Electron input path stays functional.
+  portalGrabbedKeybindIds = new Set();
 
-  const ok = await syncPortalShortcuts(
+  const result = await syncPortalShortcuts(
     keybindsToPortalShortcuts(currentKeybinds),
     {
       onActivated: handlePortalActivated,
       onDeactivated: handlePortalDeactivated,
       onConnectionLost: handlePortalConnectionLost,
+      onShortcutsChanged: handlePortalShortcutsChanged,
     },
   );
 
-  if (ok) {
-    pttLog("✓ Portal global shortcuts registered");
+  if (result.bound) {
+    // While a portal session is live the compositor swallows grabbed keys
+    // even when our window is focused, so the Electron path must stand down
+    // for exactly those keybinds. KDE echoes every shortcut with the trigger
+    // it ACTUALLY bound (which may differ from our request if the user
+    // re-mapped it in the dialog, and is "" if the user declined to assign a
+    // key); GNOME answers with a different shape, so fall back to our own
+    // keysym-representability check when the map is empty.
+    portalTriggers = result.triggers.size > 0 ? result.triggers : portalTriggers;
+    recomputePortalGrabbed();
+    pttLog(
+      "✓ Portal global shortcuts registered; grabbed keybinds:",
+      [...portalGrabbedKeybindIds],
+    );
+    if (portalGrabbedKeybindIds.size > 0) {
+      pttLog(
+        "Pressing the PTT key should now log a Portal Activated/Deactivated " +
+          "pair; if it does not, the portal relay is the broken link.",
+      );
+    }
   } else {
     pttLog("✗ Portal global shortcuts unavailable");
   }
@@ -999,6 +1081,8 @@ export function unregisterPushToTalkHotkey(
   closePortalShortcuts();
   portalKeybindIds = new Map();
   portalGrabbedKeybindIds = new Set();
+  portalTriggers = new Map();
+  portalSignalsSeen = 0;
 
   heldKeys.clear();
   heldPttBindings.clear();
@@ -1007,6 +1091,24 @@ export function unregisterPushToTalkHotkey(
 
 export function getPushToTalkState(): boolean {
   return isPttActive;
+}
+
+/**
+ * Wayland/portal diagnostics for the settings UI: whether the portal session
+ * is live and which key the desktop says it grabbed.
+ */
+function getPortalPushToTalkStatus(): {
+  wayland: boolean;
+  sessionActive: boolean;
+  triggers: Record<string, string>;
+  signalsSeen: number;
+} {
+  return {
+    wayland: isWayland,
+    sessionActive: isPortalSessionActive(),
+    triggers: Object.fromEntries(portalTriggers),
+    signalsSeen: portalSignalsSeen,
+  };
 }
 
 export function initPushToTalk(): void {
@@ -1071,6 +1173,22 @@ export function initPushToTalk(): void {
   ipcMain.on("push-to-talk-request-state", () => {
     pttLog("Renderer requested PTT state, sending...");
     sendPttState(isPttActive);
+  });
+
+  // Wayland/portal diagnostics + the desktop's own shortcut-settings entry
+  // point (KDE opens System Settings > Global Shortcuts for our component).
+  ipcMain.handle("push-to-talk-portal-status", async () => {
+    const fresh = await listPortalShortcuts();
+    if (fresh.size > 0) {
+      for (const [id, trigger] of fresh) portalTriggers.set(id, trigger);
+      recomputePortalGrabbed();
+    }
+    return getPortalPushToTalkStatus();
+  });
+
+  ipcMain.handle("push-to-talk-open-shortcut-settings", () => {
+    if (!isWayland) return false;
+    return openPortalShortcutSettings();
   });
 
   if (config.pushToTalk) {

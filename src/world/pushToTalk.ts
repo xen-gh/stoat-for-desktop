@@ -19,6 +19,17 @@ interface ParsedKeybind {
   meta: boolean;
 }
 
+interface PortalStatus {
+  /** Running on a native Wayland session (portal path is in use). */
+  wayland: boolean;
+  /** A portal session with registered shortcuts is currently live. */
+  sessionActive: boolean;
+  /** Portal shortcut id -> key the desktop has assigned ("" = no key). */
+  triggers: Record<string, string>;
+  /** Activated signals received since registration. */
+  signalsSeen: number;
+}
+
 let pttConfig: PttConfig = {
   enabled: false,
   keybind: "V",
@@ -271,6 +282,23 @@ contextBridge.exposeInMainWorld("pushToTalk", {
     configCallbacks.delete(callback);
     pttLog("Config listener removed");
   },
+
+  /**
+   * Wayland only: how the desktop portal currently sees our PTT shortcut.
+   * KDE answers with the key it actually assigned ("" = registered but no
+   * key); other desktops return an empty triggers map.
+   */
+  getPortalStatus: (): Promise<PortalStatus | null> =>
+    ipcRenderer.invoke("push-to-talk-portal-status").catch(() => null),
+
+  /**
+   * Wayland (KDE) only: ask the desktop to open its global-shortcut settings
+   * for this app. Returns false when the desktop does not support it.
+   */
+  openShortcutSettings: (): Promise<boolean> =>
+    ipcRenderer
+      .invoke("push-to-talk-open-shortcut-settings")
+      .catch(() => false),
 });
 
 // Request initial config from main process
