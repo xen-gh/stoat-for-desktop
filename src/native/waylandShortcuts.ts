@@ -17,6 +17,8 @@ import EventEmitter from "node:events";
 
 import { app } from "electron";
 
+import { desktopEnvironment, isKde } from "../constants";
+
 const PORTAL_DESTINATION = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH = "/org/freedesktop/portal/desktop";
 const GLOBAL_SHORTCUTS_INTERFACE = "org.freedesktop.portal.GlobalShortcuts";
@@ -69,6 +71,9 @@ export interface PortalShortcutHandlers {
   onActivated: (shortcutId: string) => void;
   onDeactivated: (shortcutId: string) => void;
   onConnectionLost: (reason: string) => void;
+  // The user edited the binding in the desktop's shortcut settings (KDE emits
+  // ShortcutsChanged; GNOME does not). Triggers reflect the new assignments.
+  onShortcutsChanged?: (triggers: PortalTriggerMap) => void;
 }
 
 // Mirrors pushToTalk.ts: electron-forge start does not set NODE_ENV, so also
@@ -86,7 +91,7 @@ let sessionHandle: string | null = null;
 let boundSignature: string | null = null;
 let lastShortcuts: PortalShortcut[] | null = null;
 let handlers: PortalShortcutHandlers | null = null;
-let bindInFlight: Promise<boolean> | null = null;
+let bindInFlight: Promise<PortalSyncResult> | null = null;
 let generation = 0;
 let portalRestartAttempts = 0;
 let portalRestartTimeout: NodeJS.Timeout | null = null;
@@ -143,6 +148,104 @@ function extractNumberProperty(value: unknown): number | undefined {
   const unwrapped = unwrapScalar(value);
   return typeof unwrapped === "number" ? unwrapped : undefined;
 }
+
+// dbus-native encodes dictionaries either as arrays of [key, value] entries or
+// as plain objects depending on the signature; normalize both to entry pairs.
+function dictEntries(dict: unknown): Array<[string, unknown]> {
+  if (dict instanceof Map) {
+    return Array.from(dict.entries(), (entry) => [String(entry[0]), entry[1]]);
+  }
+  if (Array.isArray(dict)) {
+    return dict
+      .filter(
+        (item: unknown): item is [string, unknown] =>
+          Array.isArray(item) && typeof item[0] === "string",
+      )
+      .map((item) => [item[0], item[1]]);
+  }
+  if (dict && typeof dict === "object") {
+    return Object.entries(dict as Record<string, unknown>);
+  }
+  return [];
+}
+
+// True when `props` is (or wraps, via variant/array encodings) a dict that
+// carries the per-shortcut option keys of a(sa{sv}) shortcut structs.
+function dictHasShortcutKeys(props: unknown, depth = 0): boolean {
+  const entries = dictEntries(props);
+  if (
+    entries.some(
+      ([key]) => key === "trigger_description" || key === "description",
+    )
+  ) {
+    return true;
+  }
+  if (depth >= 4) return false;
+  return entries.some(([, value]) => dictHasShortcutKeys(value, depth + 1));
+}
+
+// Pull trigger_description out of a shortcut options dict, tolerating the
+// nested variant wrappers dbus-native produces. Missing => "" (no key bound).
+function extractTriggerString(props: unknown, depth = 0): string {
+  const entries = dictEntries(props);
+  const hit = entries.find(([key]) => key === "trigger_description");
+  if (hit) {
+    const trigger = unwrapScalar(hit[1]);
+    return typeof trigger === "string" ? trigger : "";
+  }
+  if (depth >= 4) return "";
+  for (const [, value] of entries) {
+    const nested = extractTriggerString(value, depth + 1);
+    if (nested) return nested;
+  }
+  return "";
+}
+
+/**
+ * Portal implementations that answer BindShortcuts/ListShortcuts echo an
+ * `a(sa{sv})` dict: shortcutId -> { description, trigger_description }.
+ * KDE echoes every registered shortcut with the trigger it ACTUALLY bound
+ * (human-readable Qt text, e.g. "Ctrl+Shift+F9" or "CapsLock, CapsLock";
+ * "" when the user declined to assign a key). GNOME replies with a "Bound"
+ * dict instead, so nothing matches and the result stays empty.
+ *
+ * dbus-native wraps variants and dicts in nested arrays whose exact shape
+ * varies, so search structurally: the first array of [id, props] pairs whose
+ * props all carry shortcut option keys wins.
+ */
+function findShortcutStructs(node: unknown, depth = 0): Array<[string, string]> {
+  if (depth > 6) return [];
+
+  if (Array.isArray(node)) {
+    const pairs = node.filter(
+      (item): item is [string, unknown] =>
+        Array.isArray(item) && typeof item[0] === "string" && item.length >= 2,
+    );
+    if (pairs.length > 0 && pairs.every(([, props]) => dictHasShortcutKeys(props))) {
+      return pairs.map(([id, props]) => [id, extractTriggerString(props)]);
+    }
+    for (const child of node) {
+      const found = findShortcutStructs(child, depth + 1);
+      if (found.length > 0) return found;
+    }
+    return [];
+  }
+
+  if (node && typeof node === "object") {
+    const values =
+      node instanceof Map
+        ? Array.from(node.values())
+        : Object.values(node as Record<string, unknown>);
+    for (const child of values) {
+      const found = findShortcutStructs(child, depth + 1);
+      if (found.length > 0) return found;
+    }
+  }
+  return [];
+}
+
+/** shortcut id -> trigger the portal actually registered ("" = bound but no key) */
+export type PortalTriggerMap = Map<string, string>;
 
 /**
  * Build the stable portal shortcut ID for a parsed keybind. IDs must stay
@@ -215,8 +318,62 @@ export function keybindToPreferredTrigger(
   return [...modifiers, keysym].join("+");
 }
 
-export function keybindsToPortalShortcuts(
-  keybinds: PortalKeybindInput[],
+/**
+ * KDE answers BindShortcuts with human-readable trigger text ("Ctrl+Shift+F9",
+ * "CapsLock", "" when the user declined to assign a key). Compare that text to
+ * the keybind we asked for to learn what the compositor ACTUALLY grabbed:
+ * an id bound to some other combination must not suppress the Electron input
+ * path, and an id with no key at all must not either.
+ */
+export function portalTriggerMatchesKeybind(
+  triggerText: string,
+  keybind: PortalKeybindInput,
+): boolean {
+  const ours = keybindToPreferredTrigger(keybind);
+  if (!ours) return false;
+  const wanted = canonicalizeTrigger(ours);
+  if (!wanted) return false;
+
+  let sawUnparsable = false;
+  for (const alternative of triggerText.split(",")) {
+    const canonical = canonicalizeTrigger(alternative);
+    if (canonical === null) {
+      sawUnparsable = true;
+      continue;
+    }
+    if (canonical === wanted) return true;
+  }
+  // Unrecognized text: assume the grab happened rather than risk activating
+  // twice (portal signal + Electron key event) for the same physical key.
+  return sawUnparsable;
+}
+
+/** "Ctrl+Shift+F9" / "CTRL+SHIFT+F9" -> "ctrl+shift|f9"; null if unparsable. */
+function canonicalizeTrigger(raw: string): string | null {
+  const parts = raw
+    .trim()
+    .split("+")
+    .map((part) => part.trim().toLowerCase())
+    .filter(Boolean);
+  if (parts.length === 0) return null;
+
+  const modifiers = new Set<string>();
+  let key = "";
+  for (const part of parts) {
+    if (part === "ctrl" || part === "control") modifiers.add("ctrl");
+    else if (part === "alt" || part === "option") modifiers.add("alt");
+    else if (part === "shift") modifiers.add("shift");
+    else if (part === "meta" || part === "super" || part === "logo")
+      modifiers.add("meta");
+    else if (part === "+") key = "plus";
+    else if (part.length <= 20) key = part.replace(/[\s_-]/g, "");
+    else return null;
+  }
+  if (!key) return null;
+  return `${[...modifiers].sort().join("+")}|${key}`;
+}
+
+export function keybindsToPortalShortcuts(  keybinds: PortalKeybindInput[],
 ): PortalShortcut[] {
   const shortcuts: PortalShortcut[] = [];
   const seenTriggers = new Set<string>();
@@ -393,11 +550,12 @@ function schedulePortalReconnect(reason: string): void {
   if (portalRestartTimeout) clearTimeout(portalRestartTimeout);
   portalRestartTimeout = setTimeout(async () => {
     try {
-      const ok = await syncPortalShortcuts(
+      const result = await syncPortalShortcuts(
         lastShortcuts as PortalShortcut[],
         handlers as PortalShortcutHandlers,
       );
-      if (ok) waylandLog("✓ Portal connection restored and shortcuts rebound");
+      if (result.bound)
+        waylandLog("✓ Portal connection restored and shortcuts rebound");
     } catch (err: any) {
       waylandLog("Portal reconnect failed:", err?.message || err);
     } finally {
@@ -459,6 +617,20 @@ function attachSignalRouter(
         const onPortalPath = msg.path === PORTAL_PATH;
         const signalSession = onPortalPath ? msg.body[0] : msg.path;
         if (signalSession === sessionHandle) {
+          // KDE: ShortcutsChanged(o session, a(sa{sv}) shortcuts) fires when
+          // the user re-assigns or clears the shortcut in System Settings.
+          if (msg.member === "ShortcutsChanged") {
+            const triggers: PortalTriggerMap = new Map(
+              findShortcutStructs(msg.body),
+            );
+            waylandLog(
+              "Portal ShortcutsChanged:",
+              JSON.stringify(Array.from(triggers.entries())),
+            );
+            handlers?.onShortcutsChanged?.(triggers);
+            return;
+          }
+
           const shortcutId = onPortalPath ? msg.body[1] : msg.body[0];
           if (typeof shortcutId !== "string" || shortcutId === "") return;
 
@@ -600,7 +772,9 @@ function callPortal(
 async function connectAndRegister(): Promise<void> {
   if (runtimeBus) return;
 
-  waylandLog("Connecting to session bus...");
+  waylandLog(
+    `Connecting to session bus... (desktop: ${desktopEnvironment || "unknown"}, KDE: ${isKde})`,
+  );
   // direct: true skips dbus-native's automatic Hello (its callback throws on
   // error replies); invokeHello() sends Hello ourselves with error handling.
   const sessionBus = (dbus as any).sessionBus({
@@ -626,7 +800,7 @@ async function connectAndRegister(): Promise<void> {
   runtimeBus = currentBus;
 
   let uniqueName: string | undefined;
-  let lastHelloError: unknown;
+  let lastHelloError: any;
   // The very first connect in a session occasionally misses the Hello reply
   // (dbus-native socket race). One bounded in-place retry keeps
   // startup silent instead of burning a reconnect cycle.
@@ -752,7 +926,7 @@ async function createPortalSession(): Promise<string> {
 
 async function bindPortalShortcuts(
   shortcuts: PortalShortcut[],
-): Promise<boolean> {
+): Promise<PortalTriggerMap | null> {
   const currentBus = runtimeBus;
   if (!currentBus || !sessionHandle) throw new Error("No portal session");
 
@@ -809,12 +983,24 @@ async function bindPortalShortcuts(
     waylandLog(
       `✗ BindShortcuts rejected (code ${response}, likely cancelled by the user)`,
     );
-    return false;
+    return null;
   }
 
+  // KDE answers with the shortcuts it actually registered. The echoed
+  // trigger_description reflects reality even when the user re-mapped the key
+  // inside the authorization dialog (e.g. asked for CTRL+ALT+F9, got
+  // Ctrl+Shift+F9), and is "" when the user declined to assign a key. An
+  // empty map means the implementation does not echo shortcuts (GNOME).
+  const triggers: PortalTriggerMap = new Map(findShortcutStructs(responseOptions));
+  for (const [id, trigger] of triggers) {
+    waylandLog(
+      trigger
+        ? `✓ ${id} bound by portal to "${trigger}"`
+        : `⚠ ${id} registered but has no key assigned`,
+    );
+  }
   waylandLog("✓ Global shortcuts authorized and bound");
-  // Dev-only: GNOME returns a "Bound" dict here showing which shortcuts it
-  // actually grabbed, and with which trigger.
+  // Dev-only: keep the raw payload for diagnosing trigger mismatches.
   waylandLog(
     "BindShortcuts options:",
     JSON.stringify(responseOptions ?? null).slice(0, 600),
@@ -833,7 +1019,7 @@ async function bindPortalShortcuts(
     waylandLog("Session signal AddMatch failed:", err.message),
   );
 
-  return true;
+  return triggers;
 }
 
 async function closePortalSession(): Promise<void> {
@@ -866,23 +1052,32 @@ async function closePortalSession(): Promise<void> {
  * Ensure the portal session exists and the given shortcuts are bound.
  * No-op when the shortcut set is unchanged. Replaces bindings (new session,
  * new authorization dialog) when the set changed.
- * Never throws: returns false when binding is unavailable or rejected.
+ * Never throws: returns bound=false when binding is unavailable or rejected.
+ * `triggers` echoes what the portal actually registered (shortcut id ->
+ * trigger; "" = registered without a key). Empty when the implementation
+ * does not echo shortcuts (GNOME), so callers must fall back to their own
+ * representation check in that case.
  */
+export interface PortalSyncResult {
+  bound: boolean;
+  triggers: PortalTriggerMap;
+}
+
 export async function syncPortalShortcuts(
   shortcuts: PortalShortcut[],
   newHandlers: PortalShortcutHandlers,
-): Promise<boolean> {
+): Promise<PortalSyncResult> {
   handlers = newHandlers;
   lastShortcuts = shortcuts;
   isPortalIntentionallyStopped = false;
 
   if (shortcuts.length === 0) {
-    return false;
+    return { bound: false, triggers: new Map() };
   }
 
   const signature = shortcutsSignature(shortcuts);
   if (boundSignature === signature && sessionHandle) {
-    return true;
+    return { bound: true, triggers: new Map() };
   }
 
   if (bindInFlight) {
@@ -897,43 +1092,114 @@ export async function syncPortalShortcuts(
         shortcutsSignature(lastShortcuts as PortalShortcut[]) &&
       sessionHandle
     ) {
-      return true;
+      return { bound: true, triggers: new Map() };
     }
   }
 
   const myGeneration = ++generation;
 
-  bindInFlight = (async (): Promise<boolean> => {
+  bindInFlight = (async (): Promise<PortalSyncResult> => {
     try {
       await connectAndRegister();
-      if (myGeneration !== generation) return false;
+      if (myGeneration !== generation) {
+        return { bound: false, triggers: new Map() };
+      }
 
       await closePortalSession();
 
       const handle = await createPortalSession();
       // A close()/rebind may have happened while the session request was in
       // flight; do not resurrect state on a torn-down or superseded bus.
-      if (myGeneration !== generation) return false;
+      if (myGeneration !== generation) {
+        return { bound: false, triggers: new Map() };
+      }
       sessionHandle = handle;
 
-      const bound = await bindPortalShortcuts(shortcuts);
-      if (myGeneration !== generation) return false;
+      const triggers = await bindPortalShortcuts(shortcuts);
+      if (myGeneration !== generation) {
+        return { bound: false, triggers: new Map() };
+      }
 
+      const bound = triggers !== null;
       if (bound) {
         boundSignature = signature;
         portalRestartAttempts = 0;
+        return { bound: true, triggers };
       }
-      return bound;
+      return { bound: false, triggers: new Map() };
     } catch (err: any) {
       waylandLog("✗ Portal shortcut sync failed:", err?.message || err);
       schedulePortalReconnect("sync-failed");
-      return false;
+      return { bound: false, triggers: new Map() };
     } finally {
       bindInFlight = null;
     }
   })();
 
   return bindInFlight;
+}
+
+/**
+ * Ask the portal which keys the desktop currently has assigned to our ids.
+ * KDE answers with real trigger text ("Ctrl+Shift+F9", "" = unassigned);
+ * implementations that do not support the call yield an empty map.
+ */
+export async function listPortalShortcuts(): Promise<PortalTriggerMap> {
+  const currentBus = runtimeBus;
+  if (!currentBus || !sessionHandle) return new Map();
+
+  try {
+    const requestToken = token("stoat_list_req");
+    const requestPath = `/org/freedesktop/portal/desktop/request/${busSender}/${requestToken}`;
+    const responsePromise = waitForRequestResponse(
+      currentBus,
+      requestPath,
+      PORTAL_CALL_TIMEOUT_MS,
+    );
+    responsePromise.catch(() => undefined);
+
+    await callPortal(
+      currentBus,
+      "ListShortcuts",
+      PORTAL_PATH,
+      GLOBAL_SHORTCUTS_INTERFACE,
+      "oa{sv}",
+      [sessionHandle, [["handle_token", ["s", requestToken]]]],
+    );
+
+    const [code, responseOptions] = await responsePromise;
+    if (code !== 0) return new Map();
+    return new Map(findShortcutStructs(responseOptions));
+  } catch (err: any) {
+    waylandLog("ListShortcuts failed:", err?.message || err);
+    return new Map();
+  }
+}
+
+/**
+ * Ask the portal to open the desktop's global-shortcut settings for this
+ * app's component (KDE: System Settings > Global Shortcuts). Requires
+ * GlobalShortcuts v2; other desktops reject the call and we report false.
+ */
+export async function openPortalShortcutSettings(): Promise<boolean> {
+  const currentBus = runtimeBus;
+  if (!currentBus || !sessionHandle) return false;
+
+  try {
+    await callPortal(
+      currentBus,
+      "ConfigureShortcuts",
+      PORTAL_PATH,
+      GLOBAL_SHORTCUTS_INTERFACE,
+      "ssa{sv}",
+      [sessionHandle, DESKTOP_APP_ID, []],
+    );
+    waylandLog("✓ ConfigureShortcuts accepted (shortcut settings opening)");
+    return true;
+  } catch (err: any) {
+    waylandLog("ConfigureShortcuts failed:", err?.message || err);
+    return false;
+  }
 }
 
 /**
